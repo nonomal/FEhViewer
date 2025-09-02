@@ -1,16 +1,15 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:cookie_jar/cookie_jar.dart';
 import 'package:dio/dio.dart';
 import 'package:dio_cache_interceptor/dio_cache_interceptor.dart';
-import 'package:fehviewer/common/controller/advance_search_controller.dart';
-import 'package:fehviewer/common/parser/eh_parser.dart';
-import 'package:fehviewer/component/exception/error.dart';
-import 'package:fehviewer/fehviewer.dart';
-import 'package:fehviewer/pages/gallery/controller/archiver_controller.dart';
-import 'package:fehviewer/pages/gallery/controller/torrent_controller.dart';
-import 'package:fehviewer/pages/tab/fetch_list.dart';
+import 'package:eros_fe/common/controller/advance_search_controller.dart';
+import 'package:eros_fe/common/parser/eh_parser.dart';
+import 'package:eros_fe/component/exception/error.dart';
+import 'package:eros_fe/index.dart';
+import 'package:eros_fe/pages/gallery/controller/archiver_controller.dart';
+import 'package:eros_fe/pages/gallery/controller/torrent_controller.dart';
+import 'package:eros_fe/pages/tab/fetch_list.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart' hide FormData, Response, MultipartFile;
 import 'package:http_parser/http_parser.dart' as http_parser;
@@ -18,14 +17,24 @@ import 'package:http_parser/http_parser.dart' as http_parser;
 import 'api.dart';
 import 'app_dio/pdio.dart';
 
-Options getCacheOptions({bool forceRefresh = false}) {
+Options getCacheOptions({
+  bool refresh = false,
+  bool forceCache = true,
+}) {
   final options = Api.cacheOption
       .copyWith(
-        policy: forceRefresh ? CachePolicy.refreshForceCache : null,
+        policy: refresh ? CachePolicy.refresh : CachePolicy.request,
       )
       .toOptions();
 
-  return options;
+  final forceCacheOptions = Api.cacheOption
+      .copyWith(
+        policy:
+            refresh ? CachePolicy.refreshForceCache : CachePolicy.forceCache,
+      )
+      .toOptions();
+
+  return forceCache ? forceCacheOptions : options;
 }
 
 Future<GalleryList?> getGallery({
@@ -45,10 +54,10 @@ Future<GalleryList?> getGallery({
   AdvanceSearch? advanceSearch,
   bool globalSearch = false,
 }) async {
-  final AdvanceSearchController _searchController = Get.find();
+  final AdvanceSearchController searchController = Get.find();
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
 
-  logger.v('globalSearch $globalSearch');
+  logger.t('globalSearch $globalSearch');
 
   late final String _url;
   switch (galleryListType) {
@@ -99,7 +108,7 @@ Future<GalleryList?> getGallery({
     _params.addAll(gidOrTimeParams);
   }
 
-  logger.v('advanceSearch ${advanceSearch?.param}  refresh $refresh');
+  logger.t('advanceSearch ${advanceSearch?.param}  refresh $refresh');
 
   /// 高级搜索处理
   if (advanceSearch != null) {
@@ -107,23 +116,23 @@ Future<GalleryList?> getGallery({
       _params['advsearch'] = 1;
       _params.addAll(advanceSearch.param);
     }
-  } else if (globalSearch && _searchController.enableAdvance) {
+  } else if (globalSearch && searchController.enableAdvance) {
     _params['advsearch'] = 1;
-    _params.addAll(_searchController.advanceSearchMap);
+    _params.addAll(searchController.advanceSearchMap);
   }
 
   if (search != null && isFav) {
-    _params.addAll(_searchController.favSearchMap);
+    _params.addAll(searchController.favSearchMap);
   }
 
-  logger.v('url:$_url $_params');
+  logger.t('url:$_url $_params');
 
   DioHttpResponse httpResponse = await dioHttpClient.get(
     _url,
     queryParameters: _params,
     httpTransformer:
         isFav ? FavoriteListHttpTransformer() : GalleryListHttpTransformer(),
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
     cancelToken: cancelToken,
   );
 
@@ -137,7 +146,7 @@ Future<GalleryList?> getGallery({
       queryParameters: _params,
       httpTransformer:
           isFav ? FavoriteListHttpTransformer() : GalleryListHttpTransformer(),
-      options: getCacheOptions(forceRefresh: true),
+      options: getCacheOptions(refresh: true),
       cancelToken: cancelToken,
     );
   }
@@ -154,7 +163,7 @@ Future<GalleryList?> getGallery({
       queryParameters: _params,
       httpTransformer:
           isFav ? FavoriteListHttpTransformer() : GalleryListHttpTransformer(),
-      options: getCacheOptions(forceRefresh: false)
+      options: getCacheOptions(refresh: false)
         ..followRedirects = true
         ..validateStatus = (status) => (status ?? 0) < 500,
       cancelToken: cancelToken,
@@ -165,6 +174,9 @@ Future<GalleryList?> getGallery({
     return httpResponse.data as GalleryList;
   } else {
     logger.d('${httpResponse.error.runtimeType}');
+    if (httpResponse.error is CancelException) {
+      return const GalleryList();
+    }
     throw httpResponse.error ?? EhError(error: 'getGallery error');
   }
 }
@@ -212,10 +224,10 @@ Future<GalleryProvider?> getGalleryDetail({
   DioHttpResponse httpResponse = await dioHttpClient.get(
     url,
     httpTransformer: GalleryHttpTransformer(),
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
     cancelToken: cancelToken,
   );
-  logger.v('httpResponse.ok ${httpResponse.ok}');
+  logger.t('httpResponse.ok ${httpResponse.ok}');
   if (httpResponse.ok && httpResponse.data is GalleryProvider) {
     return httpResponse.data as GalleryProvider;
   } else {
@@ -230,18 +242,91 @@ Future<GalleryProvider?> getGalleryDetail({
   }
 }
 
-Future<GalleryImage?> fetchImageInfo(
+Future<GalleryImage?> fetchImageInfoByApi(
+  String href, {
+  String? showKey,
+  bool refresh = false,
+  String? sourceId,
+  CancelToken? cancelToken,
+}) async {
+  final isMpv = regGalleryMpvPageUrl.hasMatch(href);
+
+  // 如果 showKey 为空 或者换源重载（sourceId不为空） ，直接使用常规请求，解析html
+  if (isMpv ||
+      showKey == null ||
+      showKey.isEmpty ||
+      (sourceId?.isNotEmpty ?? false)) {
+    logger.d(
+        '使用常规请求，解析html: href $href,showKey $showKey, sourceId $sourceId, isMpv $isMpv, refresh $refresh');
+    final resultImage = await fetchImageInfoByHtml(
+      href,
+      refresh: refresh,
+      sourceId: sourceId,
+      cancelToken: cancelToken,
+    );
+    logger.t('fetchImageInfoByApi html: resultImage ${resultImage?.toJson()}');
+    logger.d('res sourceId ${resultImage?.sourceId}');
+    return resultImage;
+  }
+
+  logger.t(
+      'fetchImageInfoByApi: href $href, refresh $refresh, sourceId $sourceId, showKey $showKey');
+
+  final RegExp regExp =
+      RegExp(r'https://e[-x]hentai.org/s/([0-9a-z]+)/(\d+)-(\d+)');
+  final RegExpMatch? regResult = regExp.firstMatch(href);
+  final int gid = int.parse(regResult?.group(2) ?? '0');
+  final String imgkey = regResult?.group(1) ?? '';
+  final int page = int.parse(regResult?.group(3) ?? '0');
+
+  final Map<String, Object> reqMap = {
+    'method': 'showpage',
+    'gid': gid,
+    'page': page,
+    'imgkey': imgkey,
+    'showkey': showKey,
+  };
+
+  logger.t('fetchImageInfoByApi: reqMap $reqMap');
+
+  final String reqJsonStr = jsonEncode(reqMap);
+
+  // 请求api
+  final response = await postEhApi(reqJsonStr, forceRefresh: refresh);
+
+  logger.t('fetchImageInfoByApi: response $response');
+
+  final jsonMap = jsonDecode(response) as Map<String, dynamic>;
+
+  if (jsonMap['error'] != null && jsonMap['error'] is String) {
+    if (jsonMap['error'] == 'Key mismatch') {
+      throw EhError(type: EhErrorType.keyMismatch, error: jsonMap['error']);
+    }
+    throw EhError(type: EhErrorType.parse, error: jsonMap['error']);
+  }
+
+  final image = paraShowPageJson(jsonMap);
+  logger.t('fetchImageInfoByApi: image ${image.toJson()}');
+  logger.d('res sourceId : ${image.sourceId}');
+  if (RegExp(EHConst.REG_509_URL).hasMatch(image.imageUrl ?? '')) {
+    throw EhError(type: EhErrorType.image509);
+  }
+
+  return image;
+}
+
+Future<GalleryImage?> fetchImageInfoByHtml(
   String href, {
   bool refresh = false,
   String? sourceId,
   CancelToken? cancelToken,
   String? debugLabel,
 }) async {
-  final Map<String, dynamic> _params = {
+  final Map<String, dynamic> params = {
     if (sourceId != null && sourceId.trim().isNotEmpty) 'nl': sourceId,
   };
 
-  logger.v('fetchImageInfo: href $href, refresh $refresh, sourceId $sourceId, '
+  logger.t('fetchImageInfo: href $href, refresh $refresh, sourceId $sourceId, '
       'debugLabel $debugLabel');
 
   String mpvSer = '1';
@@ -250,33 +335,35 @@ Future<GalleryImage?> fetchImageInfo(
     mpvSer = regGalleryMpvPageUrl.firstMatch(href)?.group(3) ?? '1';
   }
 
-  logger.v('url $href  isMpv:$isMpv');
+  logger.t('url $href  isMpv:$isMpv');
 
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
   DioHttpResponse httpResponse = await dioHttpClient.get(
     href,
-    queryParameters: _params,
+    queryParameters: params,
     httpTransformer: isMpv
         ? GalleryMpvImageHttpTransformer(mpvSer, sourceId: sourceId)
         : GalleryImageHttpTransformer(),
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
     cancelToken: cancelToken,
   );
 
   if (httpResponse.ok && httpResponse.data is GalleryImage) {
-    return (httpResponse.data as GalleryImage).copyWith(href: href);
+    logger.t('url $href, fetchImageInfo ok');
+    return (httpResponse.data as GalleryImage).copyWith(href: href.oN);
   } else {
     // logger.d('error.runtimeType: ${httpResponse.error.runtimeType}');
     throw httpResponse.error ?? EhError(error: 'fetchImageInfo error');
   }
 }
 
-Future<List<GalleryImage>> getGalleryImage(
+Future<List<GalleryImage>> getGalleryImageList(
   String inUrl, {
   int? page,
   bool refresh = false,
   CancelToken? cancelToken,
 }) async {
+  logger.t('getGalleryImageList: $inUrl, page $page, refresh $refresh');
   final Map<String, dynamic> _params = {
     if (page != null) 'p': page,
   };
@@ -286,7 +373,7 @@ Future<List<GalleryImage>> getGalleryImage(
     inUrl,
     queryParameters: _params,
     httpTransformer: GalleryImageListHttpTransformer(),
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
     cancelToken: cancelToken,
   );
 
@@ -330,7 +417,7 @@ Future<String> postArchiverRemoteDownload(
     url,
     data: formData,
     httpTransformer: GalleryArchiverRemoteDownloadResponseTransformer(),
-    options: getCacheOptions(forceRefresh: true),
+    options: getCacheOptions(refresh: true),
   );
 
   if (httpResponse.ok && httpResponse.data is String) {
@@ -355,7 +442,7 @@ Future<String> postArchiverLocalDownload(
     url,
     data: formData,
     httpTransformer: GalleryArchiverLocalDownloadResponseTransformer(),
-    options: getCacheOptions(forceRefresh: true),
+    options: getCacheOptions(refresh: true),
   );
 
   if (httpResponse.ok && httpResponse.data is String) {
@@ -367,17 +454,17 @@ Future<String> postArchiverLocalDownload(
 
 Future<EhSettings?> getEhSettings(
     {bool refresh = false, String? selectProfile}) async {
-  logger.v('getEhSettings ${ehDioConfig.baseUrl}');
+  logger.t('getEhSettings ${ehDioConfig.baseUrl}');
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
   const String url = '/uconfig.php';
 
   late DioHttpResponse httpResponse;
   for (int i = 0; i < 3; i++) {
-    logger.v('getUconfig sp:$selectProfile idx:$i');
+    logger.t('getUconfig sp:$selectProfile idx:$i');
     httpResponse = await dioHttpClient.get(
       url,
       httpTransformer: UconfigHttpTransformer(),
-      options: getCacheOptions(forceRefresh: refresh || i > 0),
+      options: getCacheOptions(refresh: refresh || i > 0),
     );
 
     if (selectProfile == null) {
@@ -412,7 +499,7 @@ Future<EhMytags?> getMyTags(
       url,
       queryParameters: _params,
       httpTransformer: MyTagsHttpTransformer(),
-      options: getCacheOptions(forceRefresh: refresh || i > 0),
+      options: getCacheOptions(refresh: refresh || i > 0),
     );
 
     if (selectTagset == null) {
@@ -525,7 +612,7 @@ Future<bool> actionMytags({
     queryParameters: queryParameters,
     data: formData,
     httpTransformer: TagActionTransformer(),
-    options: getCacheOptions(forceRefresh: true)
+    options: getCacheOptions(refresh: true)
       ..followRedirects = false
       ..validateStatus = (status) => (status ?? 0) < 500,
   );
@@ -559,7 +646,7 @@ Future<EhSettings?> postEhProfile({
     data: formData,
     // data: _dataString,
     httpTransformer: UconfigHttpTransformer(),
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
   );
 
   if (httpResponse.ok && httpResponse.data is EhSettings) {
@@ -634,7 +721,7 @@ Future<T?> getEhApi<T>({
     url,
     data: data,
     httpTransformer: httpTransformer,
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
   );
 
   if (httpResponse.ok && httpResponse.data is T) {
@@ -668,13 +755,16 @@ Future<GalleryImage?> mpvLoadImageDispatch({
 
 Future<void> ehDownload({
   required String url,
-  required savePath,
+  String? savePath,
+  SavePathBuild? savePathBuilder,
   CancelToken? cancelToken,
   bool? errToast,
   bool deleteOnError = true,
   VoidCallback? onDownloadComplete,
   ProgressCallback? progressCallback,
 }) async {
+  assert(savePath != null || savePathBuilder != null);
+
   late final String downloadUrl;
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
   if (!url.startsWith(RegExp(r'https?://'))) {
@@ -682,11 +772,21 @@ Future<void> ehDownload({
   } else {
     downloadUrl = url;
   }
-  logger.v('downloadUrl $downloadUrl');
+  logger.t('downloadUrl $downloadUrl');
+
+  late final DioSavePath dioSavePath;
+  if (savePath != null) {
+    dioSavePath = savePath.toDioSavePath;
+  } else if (savePathBuilder != null) {
+    dioSavePath = DioSavePath(pathBuilder: savePathBuilder);
+  } else {
+    throw ArgumentError('savePath and savePathBuild is null');
+  }
+
   try {
     await dioHttpClient.download(
       downloadUrl,
-      savePath,
+      dioSavePath,
       deleteOnError: deleteOnError,
       onReceiveProgress: (int count, int total) {
         progressCallback?.call(count, total);
@@ -695,6 +795,7 @@ Future<void> ehDownload({
         }
       },
       cancelToken: cancelToken,
+      options: getCacheOptions(refresh: false, forceCache: false),
     );
   } on CancelException catch (e) {
     logger.d('cancel');
@@ -721,7 +822,7 @@ Future<User?> userLogin(String username, String passwd) async {
     queryParameters: {'act': 'Login', 'CODE': '01'},
     data: formData,
     httpTransformer: UserLoginTransformer(),
-    options: getCacheOptions(forceRefresh: true)
+    options: getCacheOptions(refresh: true)
       ..headers?['referer'] =
           'https://forums.e-hentai.org/index.php?act=Login&CODE=00',
   );
@@ -742,7 +843,7 @@ Future<User?> getUserInfo(String userId, {bool forceRefresh = true}) async {
     url,
     queryParameters: {'showuser': userId},
     httpTransformer: UserInfoPageTransformer(),
-    options: getCacheOptions(forceRefresh: forceRefresh)
+    options: getCacheOptions(refresh: forceRefresh)
       ..headers?['referer'] = 'https://forums.e-hentai.org/index.php',
   );
 
@@ -780,11 +881,13 @@ Future<bool?> postComment({
     httpTransformer: HttpTransformerBuilder(
       (response) {
         logger.d('statusCode ${response.statusCode}');
-        return DioHttpResponse<bool>.success(response.statusCode == 302);
+        return DioHttpResponse<bool>.success(response.statusCode == 200 ||
+            response.statusCode == 302 ||
+            response.statusCode == 303);
       },
     ),
-    options: getCacheOptions(forceRefresh: true)
-      ..followRedirects = false
+    options: getCacheOptions(refresh: true)
+      ..followRedirects = true
       ..validateStatus = (status) => (status ?? 0) < 500,
   );
 
@@ -820,7 +923,7 @@ Future<void> galleryAddFavorite(
     url,
     queryParameters: _params,
     data: formData,
-    options: getCacheOptions(forceRefresh: true),
+    options: getCacheOptions(refresh: true),
   );
 }
 
@@ -840,7 +943,7 @@ Future<FavAdd> galleryGetFavorite(
   DioHttpResponse httpResponse = await dioHttpClient.get(
     url,
     queryParameters: _params,
-    options: getCacheOptions(forceRefresh: true),
+    options: getCacheOptions(refresh: true),
     httpTransformer: HttpTransformerBuilder(
       (response) async {
         final favAdd = await compute(parserAddFavPage, response.data as String);
@@ -858,8 +961,8 @@ Future<FavAdd> galleryGetFavorite(
 
 Future<Map> getGithubApi(String url) async {
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
-  DioHttpResponse httpResponse = await dioHttpClient.get(url,
-      options: getCacheOptions(forceRefresh: true));
+  DioHttpResponse httpResponse =
+      await dioHttpClient.get(url, options: getCacheOptions(refresh: true));
   if (httpResponse.ok && httpResponse.data is Map) {
     return httpResponse.data as Map;
   } else {
@@ -873,7 +976,7 @@ Future<void> getExIgneous() async {
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
   DioHttpResponse httpResponse = await dioHttpClient.get(
     url,
-    options: getCacheOptions(forceRefresh: true),
+    options: getCacheOptions(refresh: true),
   );
   if (!httpResponse.ok) {
     throw httpResponse.error ?? HttpException('getExIgneous error');
@@ -895,7 +998,7 @@ Future<String> getTorrentToken(
   DioHttpResponse httpResponse = await dioHttpClient.get(
     url,
     queryParameters: _params,
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
     httpTransformer: HttpTransformerBuilder(
       (response) {
         final RegExp rTorrentTk =
@@ -921,7 +1024,7 @@ Future<TorrentProvider> getTorrent(
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
   DioHttpResponse httpResponse = await dioHttpClient.get(
     url,
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
     httpTransformer: HttpTransformerBuilder(
       (response) async {
         final torrentProvider =
@@ -944,7 +1047,7 @@ Future<ArchiverProvider> getArchiver(
   DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
   DioHttpResponse httpResponse = await dioHttpClient.get(
     url,
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
     httpTransformer: HttpTransformerBuilder(
       (response) async {
         final archiverProvider =
@@ -965,11 +1068,14 @@ Future<String> postEhApi(
   bool forceRefresh = true,
 }) async {
   const String url = '/api.php';
-  DioHttpClient dioHttpClient = DioHttpClient(dioConfig: globalDioConfig);
+  DioHttpClient dioHttpClient = DioHttpClient(
+      dioConfig: globalDioConfig.copyWith(
+    contentType: Headers.jsonContentType,
+  ));
   DioHttpResponse httpResponse = await dioHttpClient.post(
     url,
     data: data,
-    options: getCacheOptions(forceRefresh: forceRefresh),
+    options: getCacheOptions(refresh: forceRefresh),
   );
   if (httpResponse.ok && httpResponse.data is String) {
     return httpResponse.data as String;
@@ -1012,7 +1118,7 @@ Future<GalleryList?> searchImage(
       },
     ),
     options: getCacheOptions(
-      forceRefresh: true,
+      refresh: true,
     )
       ..followRedirects = false
       ..validateStatus = (status) => (status ?? 0) < 500,
@@ -1028,7 +1134,7 @@ Future<GalleryList?> searchImage(
   httpResponse = await dioHttpClient.get(
     location,
     httpTransformer: GalleryListHttpTransformer(),
-    options: getCacheOptions(forceRefresh: true),
+    options: getCacheOptions(refresh: true),
     cancelToken: cancelToken,
   );
 
@@ -1052,7 +1158,7 @@ Future<EhHome?> getEhHome({bool refresh = false}) async {
         return DioHttpResponse<EhHome>.success(ehHome);
       },
     ),
-    options: getCacheOptions(forceRefresh: refresh),
+    options: getCacheOptions(refresh: refresh),
   );
 
   if (httpResponse.ok && httpResponse.data is EhHome) {

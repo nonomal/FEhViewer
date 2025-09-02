@@ -1,39 +1,36 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart';
+import 'package:eros_fe/common/controller/download/download_monitor.dart' as dm;
+import 'package:eros_fe/common/controller/download/download_path_manager.dart';
+import 'package:eros_fe/common/controller/download/download_task_manager.dart'
+    as dtm;
+import 'package:eros_fe/common/controller/download/gallery_slot_manager.dart';
+import 'package:eros_fe/common/controller/download/image_download_processor.dart';
+import 'package:eros_fe/common/controller/download/storage_adapter.dart';
+import 'package:eros_fe/common/service/controller_tag_service.dart';
+import 'package:eros_fe/common/service/ehsetting_service.dart';
+import 'package:eros_fe/component/exception/error.dart';
+import 'package:eros_fe/component/quene_task/quene_task.dart';
+import 'package:eros_fe/index.dart';
+import 'package:eros_fe/network/app_dio/pdio.dart';
+import 'package:eros_fe/pages/gallery/controller/gallery_page_controller.dart';
+import 'package:eros_fe/pages/tab/controller/download_view_controller.dart';
+import 'package:eros_fe/store/db/entity/gallery_image_task.dart';
+import 'package:eros_fe/store/db/entity/gallery_task.dart';
 import 'package:executor/executor.dart';
-import 'package:fehviewer/common/global.dart';
-import 'package:fehviewer/common/service/controller_tag_service.dart';
-import 'package:fehviewer/common/service/ehconfig_service.dart';
-import 'package:fehviewer/component/exception/error.dart';
-import 'package:fehviewer/component/quene_task/quene_task.dart';
-import 'package:fehviewer/models/base/eh_models.dart';
-import 'package:fehviewer/network/api.dart';
-import 'package:fehviewer/network/request.dart';
-import 'package:fehviewer/pages/gallery/controller/gallery_page_controller.dart';
-import 'package:fehviewer/pages/tab/controller/download_view_controller.dart';
-import 'package:fehviewer/store/db/entity/gallery_image_task.dart';
-import 'package:fehviewer/store/db/entity/gallery_task.dart';
-import 'package:fehviewer/utils/logger.dart';
-import 'package:fehviewer/utils/saf_helper.dart';
-import 'package:fehviewer/utils/toast.dart';
-import 'package:fehviewer/utils/utility.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
-import 'package:shared_storage/shared_storage.dart' as ss;
-import 'package:sprintf/sprintf.dart' as sp;
 
 import 'cache_controller.dart';
-import 'download_state.dart';
-
-const int _kDefNameLen = 4;
+import 'download_state.dart'
+    hide kPeriodSeconds, kMaxCount, kCheckMaxCount, kRetryThresholdTime;
 
 Future<String> get defDownloadPath async => GetPlatform.isAndroid
     ? await getAndroidDefaultDownloadPath()
@@ -51,52 +48,45 @@ Future<String> getAndroidDefaultDownloadPath() async {
   return downloadPath;
 }
 
-@immutable
-class TaskStatus {
-  const TaskStatus(this.value);
-
-  final int value;
-
-  static TaskStatus from(int value) => TaskStatus(value);
-
-  static const undefined = TaskStatus(0);
-  static const enqueued = TaskStatus(1);
-  static const running = TaskStatus(2);
-  static const complete = TaskStatus(3);
-  static const failed = TaskStatus(4);
-  static const canceled = TaskStatus(5);
-  static const paused = TaskStatus(6);
-
-  @override
-  bool operator ==(Object o) {
-    if (identical(this, o)) {
-      return true;
-    }
-
-    return o is TaskStatus && o.value == value;
-  }
-
-  @override
-  int get hashCode => value.hashCode;
-
-  @override
-  String toString() {
-    return 'TaskStatus{value: $value}';
-  }
-}
+// 使用dtm中定义的TaskStatus
+typedef TaskStatus = dtm.TaskStatus;
 
 class DownloadController extends GetxController {
   final DownloadState dState = DownloadState();
 
-  final EhConfigService ehConfigService = Get.find();
+  final EhSettingService ehSettingService = Get.find();
   final CacheController cacheController = Get.find();
+
+  // 新增的委托类实例
+  late final DownloadPathManager pathManager;
+  late final dtm.DownloadTaskManager taskManager;
+  late final dm.DownloadMonitor downloadMonitor;
+  late final ImageDownloadProcessor imageProcessor;
+  late final StorageAdapter storageAdapter;
+  late final GallerySlotManager gallerySlotManager;
 
   @override
   void onInit() {
     super.onInit();
     // logger.d(
-    //     'DownloadController onInit multiDownload:${ehConfigService.multiDownload}');
-    dState.executor = Executor(concurrency: ehConfigService.multiDownload);
+    //     'DownloadController onInit multiDownload:${ehSettingService.multiDownload}');
+    dState.executor = Executor(concurrency: ehSettingService.multiDownload);
+
+    // 初始化委托类
+    storageAdapter = StorageAdapter();
+    pathManager = DownloadPathManager(ehSettingService);
+    taskManager =
+        dtm.DownloadTaskManager(dState, storageAdapter: storageAdapter);
+    downloadMonitor = dm.DownloadMonitor(dState);
+    imageProcessor = ImageDownloadProcessor(dState, cacheController);
+
+    // 初始化画廊槽位管理器
+    gallerySlotManager = GallerySlotManager(
+      maxConcurrentGalleries: ehSettingService.concurrentGalleries,
+      onStartGallery: _startGalleryDownload,
+      onUpdateStatus: galleryTaskUpdateStatus,
+    );
+
     asyncInit();
   }
 
@@ -107,80 +97,22 @@ class DownloadController extends GetxController {
   }
 
   Future<void> asyncInit() async {
-    await updateCustomDownloadPath();
-    allowMediaScan(ehConfigService.allowMediaScan);
-    initGalleryTasks();
+    await pathManager.updateCustomDownloadPath();
+    pathManager.allowMediaScan(ehSettingService.allowMediaScan);
+    await taskManager.initGalleryTasks(
+      addGalleryTaskCallback: _addGalleryTask,
+      downloadTaskMigrationCallback: downloadTaskMigration,
+    );
   }
 
   Future<void> updateCustomDownloadPath() async {
-    final customDownloadPath = ehConfigService.downloadLocatino;
-    logger.d('customDownloadPath:$customDownloadPath');
-    if (!GetPlatform.isAndroid ||
-        customDownloadPath.isEmpty ||
-        customDownloadPath.isContentUri) {
-      return;
-    }
-
-    final uri = safMakeUri(path: customDownloadPath, isTreeUri: true);
-    ehConfigService.downloadLocatino = uri.toString();
+    await pathManager.updateCustomDownloadPath();
     restoreGalleryTasks();
-
-    logger.d('updateCustomDownloadPath $uri');
   }
 
   /// 切换允许媒体扫描
   Future<void> allowMediaScan(bool allow) async {
-    final downloadPath = await _getGalleryDownloadPath();
-
-    if (Platform.isAndroid) {
-      final uriList = await ss.persistedUriPermissions();
-      logger.d('uriList:\n${uriList?.map((e) => e.toString()).join('\n')}');
-      if (uriList == null || uriList.isEmpty) {
-        logger.e('allowMediaScan uriList is null');
-      }
-    }
-
-    final pathList = <String>[];
-
-    logger.v('allowMediaScan $pathList');
-
-    pathList.add(downloadPath);
-
-    for (final dirPath in pathList) {
-      logger.v('media path: $dirPath');
-      if (dirPath.isContentUri) {
-        // SAF 方式
-        if (allow) {
-          final file = await ss.findFile(Uri.parse(dirPath), '.nomedia');
-          if (file != null) {
-            logger.d('delete: ${file.uri}');
-            await ss.delete(file.uri);
-          }
-        } else {
-          final file = await ss.findFile(Uri.parse(dirPath), '.nomedia');
-          if (file == null) {
-            final result = await ss.createFileAsString(
-              Uri.parse(dirPath),
-              mimeType: '',
-              displayName: '.nomedia',
-              content: '',
-            );
-            logger.d('create nomedia result: ${result?.uri}');
-          }
-        }
-      } else {
-        // 文件路径方式
-        final File noMediaFile = File(path.join(dirPath, '.nomedia'));
-
-        if (allow && await noMediaFile.exists()) {
-          logger.d('delete $noMediaFile');
-          noMediaFile.delete(recursive: true);
-        } else if (!allow && !await noMediaFile.exists()) {
-          logger.d('create $noMediaFile');
-          noMediaFile.create(recursive: true);
-        }
-      }
-    }
+    await pathManager.allowMediaScan(allow);
   }
 
   /// 下载画廊
@@ -195,48 +127,49 @@ class DownloadController extends GetxController {
     String? category,
     String? uploader,
     bool downloadOri = false,
+    String? showKey,
   }) async {
-    int _gid = 0;
-    String _token = '';
+    int gid0 = 0;
+    String token0 = '';
     if (gid == null || token == null) {
-      final RegExpMatch _match =
+      final RegExpMatch match =
           RegExp(r'/g/(\d+)/([0-9a-f]{10})/?').firstMatch(url)!;
-      _gid = int.parse(_match.group(1)!);
-      _token = _match.group(2)!;
+      gid0 = int.parse(match.group(1)!);
+      token0 = match.group(2)!;
     }
 
     // 先查询任务是否已存在
-    final GalleryTask? _oriTask =
-        await isarHelper.findGalleryTaskByGid(gid ?? -1);
-    if (_oriTask != null) {
+    final GalleryTask? oriTask =
+        await isarHelper.findGalleryTaskByGidIsolate(gid ?? -1);
+    if (oriTask != null) {
       showToast('Download task existed');
       logger.i('$gid 任务已存在');
-      logger.d('${_oriTask.toString()} ');
+      logger.d('${oriTask.toString()} ');
       return;
     }
 
-    final String _galleryDirName = path.join(
+    final String galleryDirName = path.join(
       '$gid - ${path.split(title).join('_').replaceAll(RegExp(r'[/:*"<>|,?]'), '_')}',
     );
-    String _dirPath;
+    String dirPath;
     try {
-      _dirPath = await _getGalleryDownloadPath(dirName: _galleryDirName);
+      dirPath = await _getGalleryDownloadPath(dirName: galleryDirName);
     } catch (err, stack) {
-      logger.e('创建目录失败', err, stack);
+      logger.e('创建目录失败', error: err, stackTrace: stack);
       showToast('create Directory error, $err');
       return;
     }
 
-    logger.d('downloadPath:$_dirPath');
+    logger.d('downloadPath:$dirPath');
 
     // 登记主任务表
     final GalleryTask galleryTask = GalleryTask(
-      gid: gid ?? _gid,
-      token: token ?? _token,
+      gid: gid ?? gid0,
+      token: token ?? token0,
       url: url,
       title: title,
       fileCount: fileCount,
-      dirPath: _dirPath,
+      dirPath: dirPath,
       status: TaskStatus.enqueued.value,
       addTime: DateTime.now().millisecondsSinceEpoch,
       coverUrl: coverUrl,
@@ -244,17 +177,19 @@ class DownloadController extends GetxController {
       category: category,
       uploader: uploader,
       downloadOrigImage: downloadOri,
+      showKey: showKey,
     );
 
     logger.d('add NewTask ${galleryTask.toString()}');
-    isarHelper.putGalleryTask(galleryTask, replaceOnConflict: false);
+    isarHelper.putGalleryTaskIsolate(galleryTask, replaceOnConflict: false);
     dState.galleryTaskMap[galleryTask.gid] = galleryTask;
     downloadViewAnimateListAdd();
     showToast('${galleryTask.gid} Download task start');
 
+    // 使用_addGalleryTask添加到槽位管理器
     _addGalleryTask(
       galleryTask,
-      fCount: Get.find<GalleryPageController>(tag: pageCtrlTag)
+      groupCount: Get.find<GalleryPageController>(tag: pageCtrlTag)
           .gState
           .firstPageImage
           .length,
@@ -269,100 +204,92 @@ class DownloadController extends GetxController {
 
   /// 更新任务为已完成
   Future<GalleryTask?> galleryTaskComplete(int gid) async {
-    if (dState.galleryTaskMap[gid]?.status == TaskStatus.complete.value) {
-      return null;
-    }
-    logger.v('更新任务为已完成');
-    _cancelDownloadStateChkTimer(gid: gid);
-    if (!((dState.taskCancelTokens[gid]?.isCancelled) ?? true)) {
-      dState.taskCancelTokens[gid]?.cancel();
-    }
+    logger.d('画廊任务完成: gid=$gid');
+    final task = await taskManager.galleryTaskComplete(
+      gid,
+      cancelTimerCallback: _cancelDownloadStateChkTimer,
+    );
+    _updateDownloadView(['DownloadGalleryItem_$gid']);
 
-    final galleryTask = await galleryTaskUpdateStatus(gid, TaskStatus.complete);
+    // 清理该画廊的所有重试计数
+    imageProcessor.clearGalleryReDownloadCounts(gid);
 
-    // 写入一个任务信息文件 帮助恢复任务用
-    _writeTaskInfoFile(galleryTask);
+    // 通知槽位管理器状态变化
+    logger.d('通知槽位管理器画廊任务完成: gid=$gid');
+    await gallerySlotManager.onGalleryStatusChanged(gid, TaskStatus.complete);
+    logger.d('槽位管理器处理完成: gid=$gid');
 
-    return galleryTask;
-  }
-
-  // 写入元数据文件
-  Future<void> _writeTaskInfoFile(GalleryTask? galleryTask) async {
-    if (galleryTask == null) {
-      return;
-    }
-
-    final imageTaskList =
-        (await isarHelper.findImageTaskAllByGid(galleryTask.gid))
-            .map((e) => e.copyWith(imageUrl: ''))
-            .toList();
-
-    String jsonImageTaskList = jsonEncode(imageTaskList);
-    String jsonGalleryTask = jsonEncode(galleryTask.copyWith(dirPath: ''));
-    logger.v('_writeTaskInfoFile:\n$jsonGalleryTask\n$jsonImageTaskList');
-
-    final dirPath = galleryTask.realDirPath;
-    if (dirPath == null || dirPath.isEmpty) {
-      return;
-    }
-
-    final info = '$jsonGalleryTask\n$jsonImageTaskList';
-    final infoBytes = Uint8List.fromList(utf8.encode(info));
-
-    if (dirPath.isContentUri) {
-      // SAF
-      final infoDomFile = await ss.findFile(Uri.parse(dirPath), '.info');
-      if (infoDomFile?.name != null) {
-        await ss.delete(Uri.parse('$dirPath%2F.info'));
-      }
-      await ss.createFileAsBytes(
-        Uri.parse(dirPath),
-        mimeType: '',
-        displayName: '.info',
-        bytes: infoBytes,
-      );
-    } else {
-      final File _infoFile = File(path.join(dirPath, '.info'));
-      _infoFile.writeAsString(info);
-    }
+    return task;
   }
 
   /// 暂停任务
   Future<GalleryTask?> galleryTaskPaused(int gid, {bool silent = false}) async {
-    _cancelDownloadStateChkTimer(gid: gid);
-    logger.v('${dState.cancelTokenMap[gid]?.isCancelled}');
-    if (!((dState.cancelTokenMap[gid]?.isCancelled) ?? true)) {
-      dState.cancelTokenMap[gid]?.cancel();
-    }
-    if (silent) {
-      return null;
+    logger.d('画廊任务暂停: gid=$gid, silent=$silent');
+    final task = await taskManager.galleryTaskPaused(
+      gid,
+      silent: silent,
+      cancelTimerCallback: _cancelDownloadStateChkTimer,
+    );
+    if (!silent) {
+      _updateDownloadView(['DownloadGalleryItem_$gid']);
     }
 
-    return galleryTaskUpdateStatus(gid, TaskStatus.paused);
+    // 通知槽位管理器状态变化
+    logger.d('通知槽位管理器画廊任务暂停: gid=$gid');
+    await gallerySlotManager.onGalleryStatusChanged(gid, TaskStatus.paused);
+    logger.d('槽位管理器处理完成: gid=$gid');
+
+    return task;
   }
 
   /// 恢复任务
   Future<void> galleryTaskResume(int gid) async {
-    final GalleryTask? galleryTask = await isarHelper.findGalleryTaskByGid(gid);
-    if (galleryTask != null) {
-      logger.d('恢复任务 $gid');
-      _addGalleryTask(galleryTask);
-    }
+    logger.d('画廊任务恢复: gid=$gid');
+
+    // 先标记为enqueued，确保槽位管理器能正确处理此任务
+    await galleryTaskUpdateStatus(gid, TaskStatus.enqueued);
+
+    // 恢复任务，addGalleryTask会将任务添加到槽位管理器
+    await taskManager.galleryTaskResume(
+      gid,
+      addGalleryTaskCallback: _addGalleryTask,
+    );
+
+    // 注意：现在不再直接通知槽位管理器状态为running
+    // 由槽位管理器自己管理状态变更，在合适的时候启动任务
+    logger.d('恢复任务完成: gid=$gid');
   }
 
   /// 重下任务
   Future<void> galleryTaskRestart(int gid) async {
-    isarHelper.removeImageTask(gid);
+    loggerSimple.d('重启任务开始: gid=$gid');
 
-    final GalleryTask? galleryTask = await isarHelper.findGalleryTaskByGid(gid);
-    if (galleryTask != null) {
-      logger.d('重下任务 $gid ${galleryTask.url}');
-      cacheController.clearDioCache(
-          path: '${Api.getBaseUrl()}${galleryTask.url}');
-      final _reTask = galleryTask.copyWith(completCount: 0);
-      dState.galleryTaskMap[gid] = _reTask;
-      _addGalleryTask(_reTask);
+    // 先尝试暂停正在进行的任务（如果有）
+    // 这将取消现有下载和计时器
+    if (dState.galleryTaskMap.containsKey(gid) &&
+        dState.galleryTaskMap[gid]?.status == TaskStatus.running.value) {
+      loggerSimple.d('先暂停当前运行中的任务: gid=$gid');
+      await galleryTaskPaused(gid, silent: true);
     }
+
+    // 取消特定任务的所有网络请求
+    if (dState.cancelTokenMap.containsKey(gid) &&
+        !(dState.cancelTokenMap[gid]?.isCancelled ?? true)) {
+      loggerSimple.d('取消现有下载请求: gid=$gid');
+      dState.cancelTokenMap[gid]?.cancel();
+    }
+
+    // 取消该任务的计时器
+    _cancelDownloadStateChkTimer(gid);
+
+    // 调用taskManager执行任务重启
+    loggerSimple.d('执行任务重启: gid=$gid');
+    await taskManager.galleryTaskRestart(
+      gid,
+      addGalleryTaskCallback: _addGalleryTask,
+    );
+
+    loggerSimple.d('重启任务完成: gid=$gid');
   }
 
   /// 更新任务进度
@@ -371,19 +298,11 @@ class DownloadController extends GetxController {
     int? countComplete,
     String? coverImg,
   }) {
-    logger.v('galleryTaskCountUpdate gid:$gid count:$countComplete');
-    dState.curComplete[gid] = countComplete ?? 0;
-
-    if (!dState.galleryTaskMap.containsKey(gid)) {
-      return null;
-    }
-
-    dState.galleryTaskMap[gid] = dState.galleryTaskMap[gid]!.copyWith(
-      completCount: countComplete,
-      coverImage: coverImg,
+    return taskManager.galleryTaskUpdate(
+      gid,
+      countComplete: countComplete,
+      coverImg: coverImg,
     );
-
-    return dState.galleryTaskMap[gid];
   }
 
   /// 更新任务状态
@@ -391,25 +310,24 @@ class DownloadController extends GetxController {
     int gid,
     TaskStatus status,
   ) async {
-    if (dState.galleryTaskMap.containsKey(gid) &&
-        dState.galleryTaskMap[gid] != null) {
-      dState.galleryTaskMap[gid] =
-          dState.galleryTaskMap[gid]!.copyWith(status: status.value);
-      logger.v('set $gid status $status');
+    logger.d('更新任务状态: gid=$gid, 新状态=$status (${status.value})');
 
-      final _task = dState.galleryTaskMap[gid];
-      if (_task != null) {
-        isarHelper.putGalleryTask(_task);
-      }
-    }
+    // 获取当前任务状态和信息用于记录
+    GalleryTask? oldTask = dState.galleryTaskMap[gid];
+    int? oldStatus = oldTask?.status;
+    logger.d('当前任务: gid=$gid, 旧状态=$oldStatus, 任务=${oldTask?.title}');
 
-    return dState.galleryTaskMap[gid];
+    // 通过taskManager更新状态
+    final task = await taskManager.galleryTaskUpdateStatus(gid, status);
+
+    logger.d('状态更新完成: gid=$gid, 任务=${task?.title}, 新状态=${task?.status}');
+    return task;
   }
 
   /// 根据gid获取任务
   Future<List<GalleryImageTask>> getImageTasks(int gid) async {
     final List<GalleryImageTask> tasks =
-        await isarHelper.findImageTaskAllByGid(gid);
+        await isarHelper.findImageTaskAllByGidIsolate(gid);
     return tasks;
   }
 
@@ -418,59 +336,97 @@ class DownloadController extends GetxController {
     required int gid,
     bool shouldDeleteContent = true,
   }) async {
-    // 删除文件
-    final GalleryTask? _task = dState.galleryTaskMap[gid];
-    if (_task == null) {
-      return;
-    }
-    String? dirpath = _task.realDirPath;
-    logger.v('dirPath: $dirpath');
-    if (dirpath != null && shouldDeleteContent) {
-      if (dirpath.isContentUri) {
-        // SAF
-        await ss.delete(Uri.parse(dirpath));
-      } else {
-        final dir = Directory(dirpath);
-        if (await dir.exists()) {
-          await dir.delete(recursive: true);
-        }
-      }
-    }
+    // 清理该画廊的所有重试计数
+    imageProcessor.clearGalleryReDownloadCounts(gid);
 
-    if (!((dState.cancelTokenMap[_task.gid]?.isCancelled) ?? true)) {
-      dState.cancelTokenMap[_task.gid]?.cancel();
-    }
-
-    // 删除数据库记录
-    isarHelper.removeImageTask(_task.gid);
-    isarHelper.removeGalleryTask(_task.gid);
-
-    dState.galleryTaskMap.remove(gid);
+    await taskManager.removeDownloadGalleryTask(
+      gid: gid,
+      shouldDeleteContent: shouldDeleteContent,
+    );
   }
 
   void resetConcurrency() {
-    // 取消所有任务
+    loggerSimple.d('重置并发设置开始');
+
+    // 记录当前正在运行的任务GID列表，用于后续恢复
+    final List<int> runningTaskGids = dState.galleryTasks
+        .where((task) => task.status == TaskStatus.running.value)
+        .map((task) => task.gid)
+        .toList();
+    loggerSimple.d('当前运行中的任务: $runningTaskGids');
+
+    // 重置UI状态，将所有运行中的任务临时标记为入队状态
+    for (final gid in runningTaskGids) {
+      if (dState.galleryTaskMap.containsKey(gid)) {
+        GalleryTask? oldTask = dState.galleryTaskMap[gid];
+        dState.galleryTaskMap[gid] =
+            oldTask!.copyWith(status: TaskStatus.enqueued.value);
+        _updateDownloadView(['DownloadGalleryItem_$gid']);
+      }
+    }
+
+    // 取消所有网络请求
     for (final ct in dState.cancelTokenMap.values) {
       if (!ct.isCancelled) {
         ct.cancel();
       }
     }
-    _cancelDownloadStateChkTimer();
-    logger.d('reset multiDownload ${ehConfigService.multiDownload}');
-    dState.executor = Executor(concurrency: ehConfigService.multiDownload);
+    dState.cancelTokenMap.clear();
 
-    // 重新加入
+    // 取消所有计时器
+    _cancelDownloadStateChkTimer();
+
+    // 关闭旧的executor以释放资源
+    loggerSimple.d('关闭旧的executor');
+    try {
+      dState.executor.close();
+      loggerSimple.d('旧的executor已关闭');
+    } catch (e) {
+      loggerSimple.e('关闭executor出错: $e');
+    }
+
+    // 创建新的executor
+    loggerSimple.d('创建新的executor，并发数: ${ehSettingService.multiDownload}');
+    dState.executor = Executor(concurrency: ehSettingService.multiDownload);
+
+    // 设置槽位管理器的并发数
+    loggerSimple.d('设置槽位管理器的并发数: ${ehSettingService.concurrentGalleries}');
+    gallerySlotManager
+        .setMaxConcurrentGalleries(ehSettingService.concurrentGalleries);
+
+    // 清空当前槽位状态和队列
+    gallerySlotManager.resetState();
+
+    // 清除下载缓存信息，确保重新开始不受旧状态影响
+    dState.curComplete.clear();
+    dState.lastCounts.clear();
+    dState.noSpeed.clear();
+    dState.downloadSpeeds.clear();
+    dState.preComplete.clear();
+    dState.reDownloadCounts.clear(); // 清理所有重试计数
+
+    // 保存数据库中的状态更改
+    for (final gid in runningTaskGids) {
+      if (dState.galleryTaskMap.containsKey(gid)) {
+        isarHelper.putGalleryTaskIsolate(dState.galleryTaskMap[gid]!);
+      }
+    }
+
+    // 重新初始化所有任务
+    loggerSimple.d('重新初始化所有任务');
     initGalleryTasks();
+
+    loggerSimple.d('重置并发设置完成');
   }
 
   void _addAllImages(int gid, List<GalleryImage> galleryImages) {
-    for (final GalleryImage _image in galleryImages) {
+    for (final GalleryImage image in galleryImages) {
       final int? index = dState.downloadMap[gid]
-          ?.indexWhere((GalleryImage e) => e.ser == _image.ser);
+          ?.indexWhere((GalleryImage e) => e.ser == image.ser);
       if (index != null && index != -1) {
-        dState.downloadMap[gid]?[index] = _image;
+        dState.downloadMap[gid]?[index] = image;
       } else {
-        dState.downloadMap[gid]?.add(_image);
+        dState.downloadMap[gid]?.add(image);
       }
     }
   }
@@ -478,497 +434,71 @@ class DownloadController extends GetxController {
   // 添加任务队列
   void _addGalleryTask(
     GalleryTask galleryTask, {
-    int? fCount,
+    int? groupCount,
     List<GalleryImage>? images,
   }) {
+    logger.d('添加画廊任务: gid=${galleryTask.gid}, 标题=${galleryTask.title}');
     dState.taskCancelTokens[galleryTask.gid] = TaskCancelToken();
+    final showKey = galleryTask.showKey;
+    if (showKey != null) {
+      _updateShowKey(galleryTask.gid, showKey);
+    }
+
+    // 使用槽位管理器添加任务，保存 groupCount 和 images 信息
+    dState.galleryTaskExtraInfo[galleryTask.gid] = {
+      'groupCount': groupCount,
+      'images': images,
+    };
+    loggerSimple.d('将任务交给槽位管理器: gid=${galleryTask.gid}');
+    gallerySlotManager.addGalleryTask(galleryTask);
+    loggerSimple.d('槽位管理器处理完成: gid=${galleryTask.gid}');
+  }
+
+  // 启动画廊下载
+  void _startGalleryDownload(GalleryTask galleryTask) {
+    loggerSimple.d('槽位管理器请求启动画廊下载: gid=${galleryTask.gid}');
+    final extraInfo = dState.galleryTaskExtraInfo[galleryTask.gid];
+    final int? groupCount = extraInfo?['groupCount'] as int?;
+    final List<GalleryImage>? images =
+        extraInfo?['images'] as List<GalleryImage>?;
+
+    loggerSimple.d(
+        '准备添加任务到队列: gid=${galleryTask.gid}, fileCount=${galleryTask.fileCount}, groupCount=$groupCount}');
     dState.queueTask.add(
       ({name}) {
-        logger.d('excue $name');
+        logger.d('队列执行任务: $name, gid=${galleryTask.gid}');
         _startImageTask(
           galleryTask: galleryTask,
-          fCount: fCount,
+          groupCount: groupCount,
           images: images,
         );
+        logger.d('_startImageTask执行完成: gid=${galleryTask.gid}');
       },
       taskName: '${galleryTask.gid}',
     );
+    logger.d('任务已添加到队列: gid=${galleryTask.gid}');
   }
 
   // 取消下载任务定时器
-  void _cancelDownloadStateChkTimer({int? gid}) {
-    if (gid != null) {
-      dState.downloadSpeeds.remove(gid);
-      dState.noSpeed.remove(gid);
-      dState.chkTimers[gid]?.cancel();
-    } else {
-      for (final Timer? timer in dState.chkTimers.values) {
-        timer?.cancel();
-      }
-      dState.downloadSpeeds.clear();
-      dState.noSpeed.clear();
-    }
-  }
-
-  // 根据ser获取image信息
-  Future<GalleryImage?> _checkAndGetImages(
-    int gid,
-    int itemSer,
-    int filecount,
-    int firstPageCount,
-    String? url, {
-    CancelToken? cancelToken,
-  }) async {
-    GalleryImage? tImage = _getImageObj(gid, itemSer);
-
-    if (tImage == null && url != null) {
-      loggerSimple.v('ser:$itemSer 所在页尚未获取， 开始获取');
-      final images = await _fetchImages(
-        ser: itemSer,
-        fileCount: filecount,
-        firstPageCount: firstPageCount,
-        url: url,
-        cancelToken: cancelToken,
-      );
-      loggerSimple.v('images.length: ${images.length}');
-      _addAllImages(gid, images);
-      tImage = _getImageObj(gid, itemSer);
-    }
-
-    return tImage;
-  }
-
-  /// 下载图片流程控制
-  Future<void> _downloadImageFlow(
-    GalleryImage image,
-    GalleryImageTask? imageTask,
-    int gid,
-    String downloadParentPath,
-    int maxSer, {
-    bool downloadOrigImage = false, // 下载原图
-    bool reDownload = false,
-    CancelToken? cancelToken,
-    ValueChanged<String>? onDownloadCompleteWithFileName,
-  }) async {
-    loggerSimple.v('${image.ser} start');
-    if (reDownload) {
-      logger.v('${image.ser} redownload ');
-    }
-
-    late String _targetImageUrl;
-    late GalleryImage _uptImage;
-    String fileNameWithoutExtension = '';
-
-    // 存在imageTask的 用原url下载
-    final bool useOldUrl = imageTask != null &&
-        imageTask.imageUrl != null &&
-        (imageTask.imageUrl?.isNotEmpty ?? false);
-
-    final String? imageUrlFromTask = imageTask?.imageUrl;
-
-    // 使用原有url下载
-    if (useOldUrl && !reDownload && imageUrlFromTask != null) {
-      logger.v('使用原有url下载 ${image.ser} DL $imageUrlFromTask');
-
-      _targetImageUrl = imageUrlFromTask;
-      _uptImage = image;
-      if (imageTask.filePath != null && imageTask.filePath!.isNotEmpty) {
-        fileNameWithoutExtension =
-            path.basenameWithoutExtension(imageTask.filePath!);
-      } else {
-        fileNameWithoutExtension = _genFileNameWithoutExtension(image, maxSer);
-      }
-    } else if (image.href != null) {
-      logger.v('获取新的图片url');
-      if (reDownload) {
-        logger.d(
-            '重下载 ${image.ser}, 清除缓存 ${image.href} , sourceId:${imageTask?.sourceId}');
-        cacheController.clearDioCache(path: image.href ?? '');
-      }
-
-      // 否则先请求解析html
-      final GalleryImage imageFetched = await _fetchImageInfo(
-        image.href!,
-        itemSer: image.ser,
-        image: image,
-        gid: gid,
-        cancelToken: cancelToken,
-        changeSource: reDownload,
-        sourceId: imageTask?.sourceId,
-      );
-
-      if (imageFetched.imageUrl == null) {
-        throw EhError(error: 'get imageUrl error');
-      }
-
-      // 目标下载地址
-      _targetImageUrl = downloadOrigImage
-          ? imageFetched.originImageUrl ?? imageFetched.imageUrl!
-          : imageFetched.imageUrl!;
-      _uptImage = imageFetched;
-
-      logger.v(
-          'downloadOrigImage:$downloadOrigImage\nDownload _targetImageUrl:$_targetImageUrl');
-
-      fileNameWithoutExtension =
-          _genFileNameWithoutExtension(imageFetched, maxSer);
-      logger.v('fileNameWithoutExtension:$fileNameWithoutExtension');
-
-      _addAllImages(gid, [imageFetched]);
-      await _putImageTask(gid, imageFetched, status: TaskStatus.running.value);
-
-      if (reDownload) {
-        logger.v('${imageFetched.href}\n${imageFetched.imageUrl} ');
-      }
-    } else {
-      throw EhError(error: 'get image url error');
-    }
-
-    // 定义下载进度回调
-    final ProgressCallback _progressCallback = (int count, int total) {
-      dState.downloadCounts['${gid}_${image.ser}'] = count;
-    };
-
-    try {
-      // 下载图片
-      await _downloadToPath(
-        _targetImageUrl,
-        downloadParentPath,
-        fileNameWithoutExtension,
-        cancelToken: cancelToken,
-        onDownloadCompleteWithFileName: (fileName) async {
-          await _putImageTask(
-            gid,
-            _uptImage,
-            fileName: fileName,
-            status: TaskStatus.complete.value,
-          );
-          onDownloadCompleteWithFileName?.call(fileName);
-        },
-        progressCallback: _progressCallback,
-      );
-    } on DioError catch (e) {
-      if (e.response?.statusCode == 403) {
-        logger.d('403 $gid.${image.ser}下载链接已经失效 需要更新 ${image.href}');
-        final GalleryImage imageFetched = await _fetchImageInfo(
-          image.href!,
-          itemSer: image.ser,
-          image: image,
-          gid: gid,
-          cancelToken: cancelToken,
-          sourceId: _uptImage.sourceId,
-          changeSource: true,
-        );
-
-        _targetImageUrl = ehConfigService.downloadOrigImage
-            ? imageFetched.originImageUrl ?? imageFetched.imageUrl!
-            : imageFetched.imageUrl!;
-
-        logger.d('重下载 _targetImageUrl:$_targetImageUrl');
-
-        _addAllImages(gid, [imageFetched]);
-        await _putImageTask(gid, imageFetched,
-            status: TaskStatus.running.value);
-
-        await _downloadToPath(
-          _targetImageUrl,
-          downloadParentPath,
-          fileNameWithoutExtension,
-          cancelToken: cancelToken,
-          onDownloadCompleteWithFileName: (fileName) async {
-            await _putImageTask(
-              gid,
-              imageFetched,
-              fileName: fileName,
-              status: TaskStatus.complete.value,
-            );
-            onDownloadCompleteWithFileName?.call(fileName);
-          },
-          progressCallback: _progressCallback,
-        );
-      }
-    }
-  }
-
-  // 下载文件到指定路径
-  Future _downloadToPath(
-    String url,
-    String parentPath,
-    String fileNameWithoutExtension, {
-    CancelToken? cancelToken,
-    ValueChanged<String>? onDownloadCompleteWithFileName,
-    ProgressCallback? progressCallback,
-  }) async {
-    // 根据url读取缓存 存在的话直接将缓存写文件
-    try {
-      final filePath = await Api.saveImageFromExtendedCache(
-        imageUrl: url,
-        parentPath: parentPath,
-        fileNameWithoutExtension: fileNameWithoutExtension,
-      );
-      if (filePath != null) {
-        logger.d('从缓存读取文件 $filePath');
-        onDownloadCompleteWithFileName?.call(path.basename(filePath));
-        return;
-      }
-    } catch (e) {
-      logger.e('$e');
-    }
-
-    // 缓存不存在的话下载
-    String realSaveFullPath = '';
-    String tempSavePath = '';
-    String Function(Headers) savePath = (Headers headers) {
-      logger.v('headers:\n$headers');
-      final contentDisposition = headers.value('content-disposition');
-      logger.v('contentDisposition $contentDisposition');
-      final filename =
-          contentDisposition?.split(RegExp(r"filename(=|\*=UTF-8'')")).last ??
-              '';
-      final fileNameDecode = Uri.decodeFull(filename).replaceAll('/', '_');
-      logger.v(
-          'fileNameDecode: $fileNameDecode, fileBaseNameNotExt: $fileNameWithoutExtension');
-      late String ext;
-      if (fileNameDecode.isEmpty) {
-        ext = path.extension(url);
-      } else {
-        ext = path.extension(fileNameDecode);
-      }
-
-      if (parentPath.isContentUri) {
-        // temp save path ,临时下载路径，完成后再复制到SAF路径
-        tempSavePath = path.join(
-          Global.extStoreTempPath,
-          'temp_download',
-          '${generateUuidv4()}_$fileNameWithoutExtension$ext',
-        );
-        logger.v('SAF temp savePath:$tempSavePath');
-        return tempSavePath;
-      } else {
-        realSaveFullPath =
-            path.join(parentPath, '$fileNameWithoutExtension$ext');
-        return realSaveFullPath;
-      }
-    };
-
-    // 下载文件
-    await ehDownload(
-      url: url,
-      savePath: savePath,
-      cancelToken: cancelToken,
-      onDownloadComplete: () async {
-        logger.v('onDownloadComplete');
-
-        if (parentPath.isContentUri && tempSavePath.isNotEmpty) {
-          // read file
-          final File file = File(tempSavePath);
-          final bytes = await file.readAsBytes();
-
-          final extension = path.extension(tempSavePath);
-
-          final parentUri = Uri.parse(parentPath);
-
-          // SAF write file
-          final fileName = '$fileNameWithoutExtension$extension';
-          await ss.createFileAsBytes(
-            parentUri,
-            mimeType: '*/*',
-            displayName: fileName,
-            bytes: bytes,
-          );
-          // delete temp file
-          await file.delete();
-
-          onDownloadCompleteWithFileName?.call(fileName);
-        } else {
-          logger.v('normal realSaveFullPath $realSaveFullPath');
-          onDownloadCompleteWithFileName?.call(path.basename(realSaveFullPath));
-        }
-      },
-      progressCallback: progressCallback,
-    );
-  }
-
-  // 获取第一页的预览图数量
-  Future<int> _fetchFirstPageCount(
-    String url, {
-    CancelToken? cancelToken,
-  }) async {
-    final List<GalleryImage> _moreImageList = await getGalleryImage(
-      url,
-      page: 0,
-      cancelToken: cancelToken,
-      refresh: true, // 刷新画廊后加载缩略图不能从缓存读取，否则在改变每页数量后加载画廊会出错
-    );
-    return _moreImageList.length;
-  }
-
-  Future<GalleryImage> _fetchImageInfo(
-    String href, {
-    required int itemSer,
-    required GalleryImage image,
-    required int gid,
-    bool changeSource = false,
-    String? sourceId,
-    CancelToken? cancelToken,
-  }) async {
-    final String? _sourceId = changeSource ? sourceId : '';
-
-    final GalleryImage? _image = await fetchImageInfo(
-      href,
-      refresh: changeSource,
-      sourceId: _sourceId,
-      cancelToken: cancelToken,
-    );
-
-    logger.v('_image from fetch ${_image?.toJson()}');
-
-    if (_image == null) {
-      return image;
-    }
-
-    final GalleryImage _imageCopyWith = image.copyWith(
-      sourceId: _image.sourceId,
-      imageUrl: _image.imageUrl,
-      imageWidth: _image.imageWidth,
-      imageHeight: _image.imageHeight,
-      originImageUrl: _image.originImageUrl,
-      filename: _image.filename,
-    );
-
-    return _imageCopyWith;
-  }
-
-  Future<List<GalleryImage>> _fetchImages({
-    required int ser,
-    required int fileCount,
-    required String url,
-    bool isRefresh = false,
-    required int firstPageCount,
-    CancelToken? cancelToken,
-  }) async {
-    logger.v('firstPageCount $firstPageCount');
-    final int page = (ser - 1) ~/ firstPageCount;
-    logger.v('ser:$ser 所在页码为$page');
-
-    final List<GalleryImage> _moreImageList = await getGalleryImage(
-      url,
-      page: page,
-      cancelToken: cancelToken,
-      refresh: isRefresh, // 刷新画廊后加载缩略图不能从缓存读取，否则在改变每页数量后加载画廊会出错
-    );
-
-    return _moreImageList;
-  }
-
-  // 暂停所有任务
-  void _galleryTaskPausedAll() {
-    for (final _task in dState.galleryTasks) {
-      if (_task.status != TaskStatus.complete.value) {
-        galleryTaskPaused(_task.gid);
-        _updateDownloadView(['DownloadGalleryItem_${_task.gid}']);
-      }
-    }
-  }
-
-  // 生成文件名
-  String _genFileNameWithoutExtension(GalleryImage galleryImage, int maxSer) {
-    final String _fileNameWithoutExtension = '$maxSer'.length > _kDefNameLen
-        ? sp.sprintf('%0${'$maxSer'.length}d', [galleryImage.ser])
-        : sp.sprintf('%0${_kDefNameLen}d', [galleryImage.ser]);
-    return _fileNameWithoutExtension;
+  void _cancelDownloadStateChkTimer([int? gid]) {
+    downloadMonitor.cancelDownloadStateChkTimer(gid: gid);
   }
 
   Future<void> checkSafPath(
       {String? uri, bool saveDownloadPath = false}) async {
-    if (Platform.isAndroid) {
-      final String checkUri = uri ?? ehConfigService.downloadLocatino;
-      Future<void> openDocumentTree() async {
-        final uri =
-            await ss.openDocumentTree(initialUri: Uri.tryParse(checkUri));
-        logger.d('uri $uri');
-        if (uri != null && saveDownloadPath) {
-          ehConfigService.downloadLocatino = uri.toString();
-        }
-      }
-
-      final uriList = await ss.persistedUriPermissions();
-      if (uriList == null || uriList.isEmpty) {
-        logger.e('persisted uriList is null');
-        await openDocumentTree();
-      } else {
-        if (!uriList.any((element) => element.uri.toString() == checkUri)) {
-          logger.e('uriList not contains $checkUri');
-          await openDocumentTree();
-        }
-      }
-      // await safCreateDirectory(Uri.parse(checkUri));
-    }
+    await pathManager.checkSafPath(
+        uri: uri, saveDownloadPath: saveDownloadPath);
   }
 
   /// 获取下载路径
   Future<String> _getGalleryDownloadPath({String dirName = ''}) async {
-    late final String saveDirPath;
-    late final Directory savedDir;
-
-    if (ehConfigService.downloadLocatino.isNotEmpty) {
-      // 自定义路径
-      logger.v('自定义下载路径');
-      saveDirPath = path.join(ehConfigService.downloadLocatino, dirName);
-      savedDir = Directory(saveDirPath);
-    } else if (!GetPlatform.isIOS) {
-      saveDirPath = path.join(await defDownloadPath, dirName);
-      savedDir = Directory(saveDirPath);
-      logger.d('无自定义下载路径, 使用默认路径 $saveDirPath');
-    } else {
-      logger.d('iOS');
-      // iOS 记录的为相对路径 不记录doc的实际路径
-      saveDirPath = path.join('Download', dirName);
-      savedDir = Directory(path.join(Global.appDocPath, saveDirPath));
-    }
-
-    if (dirName.isEmpty) {
-      return saveDirPath;
-    }
-
-    if (saveDirPath.isContentUri) {
-      await checkSafPath(saveDownloadPath: true);
-
-      final galleryDirUrl = '${ehConfigService.downloadLocatino}%2F$dirName';
-      final uri = Uri.parse(galleryDirUrl);
-      final exists = await ss.exists(uri) ?? false;
-
-      if (exists) {
-        return galleryDirUrl;
-      }
-
-      logger.d('galleryDirUrl $galleryDirUrl');
-      final parentUri = Uri.parse(ehConfigService.downloadLocatino);
-      try {
-        final result = await ss.createDirectory(parentUri, dirName);
-        if (result != null) {
-          return result.uri.toString();
-        } else {
-          showToast('createDirectory failed');
-          throw Exception('createDirectory failed');
-        }
-      } catch (e, s) {
-        logger.e('create Directory failed', e, s);
-        showToast('create Directory failed, $galleryDirUrl');
-        rethrow;
-      }
-    } else {
-      // 判断下载路径是否存在
-      final bool hasExisted = savedDir.existsSync();
-      // 不存在就新建路径
-      if (!hasExisted) {
-        savedDir.createSync(recursive: true);
-      }
-      return saveDirPath;
-    }
+    return pathManager.getGalleryDownloadPath(dirName: dirName);
   }
 
   GalleryImage? _getImageObj(int gid, int ser) {
+    logger.d('获取图片对象: gid=$gid, ser=$ser');
+    logger.t(
+        'downloadMap: ${dState.downloadMap[gid]?.map((e) => e.ser).join(',')}');
     return dState.downloadMap[gid]
         ?.firstWhereOrNull((element) => element.ser == ser);
   }
@@ -980,23 +510,45 @@ class DownloadController extends GetxController {
 
   // 根据gid初始化下载任务计时器
   void _initDownloadStateChkTimer(int gid) {
-    // 每隔[kPeriodSeconds]时间， 执行一次
-    dState.chkTimers[gid] = Timer.periodic(
-      const Duration(seconds: kPeriodSeconds),
-      (Timer timer) {
-        final _task = dState.galleryTaskMap[gid];
-        if (_task != null && _task.fileCount == _task.completCount) {
+    logger.d('初始化下载计时器: gid=$gid');
+
+    // 直接提供回调函数，取代download_monitor内部默认实现
+    // 这样可以避免重复调用checkDownloadStall和updateDownloadSpeed
+    downloadMonitor.initDownloadStateChkTimer(
+      gid,
+      onTimerCallback: (int gid, Timer timer) {
+        final task = dState.galleryTaskMap[gid];
+        if (task != null && task.fileCount == task.completCount) {
           galleryTaskComplete(gid);
           return;
         }
 
         if (dState.galleryTaskMap[gid]?.status == TaskStatus.running.value) {
-          _totalDownloadSpeed(
+          // 更新下载速度显示
+          downloadMonitor.updateDownloadSpeed(
             gid,
-            maxCount: kMaxCount,
-            checkMaxCount: kCheckMaxCount,
-            periodSeconds: kPeriodSeconds,
+            maxCount: dm.kMaxCount,
+            periodSeconds: dm.kPeriodSeconds,
           );
+
+          // 检查下载停滞状态
+          downloadMonitor.checkDownloadStall(
+            gid,
+            checkMaxCount: dm.kCheckMaxCount,
+            periodSeconds: dm.kPeriodSeconds,
+            onRetryNeededCallback: (int gid) {
+              logger.d('检测到下载停滞，正在重试 gid:$gid, 时间:${DateTime.now()}');
+
+              // 执行重试
+              Future<void>(() => galleryTaskPaused(gid, silent: true))
+                  .then(
+                      (_) => Future.delayed(const Duration(microseconds: 1000)))
+                  .then((_) => galleryTaskResume(gid));
+            },
+          );
+
+          // 更新UI
+          _updateDownloadView(['DownloadGalleryItem_$gid']);
         }
       },
     );
@@ -1004,26 +556,40 @@ class DownloadController extends GetxController {
 
   // 初始化任务列表
   Future<void> initGalleryTasks() async {
-    await downloadTaskMigration();
-    final _tasks = await isarHelper.findAllGalleryTasks();
+    loggerSimple.d('开始初始化任务列表');
 
-    // 添加到map中
-    for (final _task in _tasks) {
-      dState.galleryTaskMap[_task.gid] = _task;
-    }
+    await taskManager.initGalleryTasks(
+      addGalleryTaskCallback: _addGalleryTask,
+      downloadTaskMigrationCallback: downloadTaskMigration,
+    );
 
-    // 继续未完成的任务
-    for (final task in _tasks) {
-      if (task.status == TaskStatus.running.value) {
-        logger.d('继续未完成的任务');
+    // 额外处理：找出所有应该继续的任务（已入队或运行中）
+    final List<GalleryTask> tasksToResume = dState.galleryTasks
+        .where((task) =>
+            task.status == TaskStatus.enqueued.value ||
+            task.status == TaskStatus.running.value)
+        .toList();
+
+    loggerSimple.d('找到需要继续的任务: ${tasksToResume.length}个');
+
+    // 确保槽位管理器有这些任务的记录
+    for (final task in tasksToResume) {
+      loggerSimple.d('检查任务: gid=${task.gid}, 状态=${task.status}');
+      if (!gallerySlotManager.isGalleryActive(task.gid) &&
+          !gallerySlotManager.isGalleryWaiting(task.gid)) {
+        loggerSimple.d('重新添加任务到槽位管理器: gid=${task.gid}');
         _addGalleryTask(task);
+      } else {
+        loggerSimple.d('任务已在槽位管理器中: gid=${task.gid}');
       }
     }
+
+    loggerSimple.d('任务初始化完成');
   }
 
   Future<void> downloadTaskMigration() async {
     final isMigrationed = hiveHelper.getDownloadTaskMigration();
-    logger.v('downloadTaskMigration $isMigrationed');
+    logger.t('downloadTaskMigration $isMigrationed');
     if (!isMigrationed) {
       logger.d('start download task Migration');
       await restoreGalleryTasks();
@@ -1031,293 +597,315 @@ class DownloadController extends GetxController {
     }
   }
 
-  // 从当前下载目录恢复下载列表数据
   Future<void> restoreGalleryTasks({bool init = false}) async {
-    final String _currentDownloadPath = await _getGalleryDownloadPath();
-    logger.d('_currentDownloadPath: $_currentDownloadPath');
-    final directory = Directory(GetPlatform.isIOS
-        ? path.join(Global.appDocPath, _currentDownloadPath)
-        : _currentDownloadPath);
-    await for (final fs in directory.list()) {
-      final infoFile = File(path.join(fs.path, '.info'));
-      if (fs is Directory && infoFile.existsSync()) {
-        logger.d('infoFile: ${infoFile.path}');
-        final info = infoFile.readAsStringSync();
-        final infoList = info
-            .split('\n')
-            .where((element) => element.trim().isNotEmpty)
-            .toList();
-        if (infoList.length < 2) {
-          continue;
-        }
+    await taskManager.restoreGalleryTasks(
+      init: init,
+      getDownloadPathCallback: _getGalleryDownloadPath,
+      restoreTasksWithPathCallback: restoreGalleryTasksWithPath,
+      restoreTasksWithSAFCallback: restoreGalleryTasksWithSAF,
+      onInitCallback: onInit,
+      resetDownloadViewAnimationKeyCallback: resetDownloadViewAnimationKey,
+    );
+  }
 
-        final taskJsonString = infoList[0];
-        final imageJsonString = infoList[1];
+  Future<void> restoreGalleryTasksWithSAF(String currentDownloadPath) async {
+    await storageAdapter.restoreGalleryTasksWithSAF(
+      currentDownloadPath,
+      _loadInfoFile,
+    );
+  }
 
-        try {
-          final galleryTask = GalleryTask.fromJson(
-                  jsonDecode(taskJsonString) as Map<String, dynamic>)
-              .copyWith(dirPath: fs.path);
-          final galleryImageTaskList = <GalleryImageTask>[];
+  // 从当前下载目录恢复下载列表数据
+  Future<void> restoreGalleryTasksWithPath(String currentDownloadPath) async {
+    await storageAdapter.restoreGalleryTasksWithPath(
+      currentDownloadPath,
+      _loadInfoFile,
+    );
+  }
 
-          final imageList = jsonDecode(imageJsonString) as List<dynamic>;
-          for (final img in imageList) {
-            final galleryImageTask =
-                GalleryImageTask.fromJson(img as Map<String, dynamic>);
-            galleryImageTaskList.add(galleryImageTask);
-          }
-
-          await isarHelper.putAllImageTask(galleryImageTaskList);
-          await isarHelper.putGalleryTask(galleryTask);
-        } catch (e, stack) {
-          logger.e('$e\n$stack');
-          continue;
-        }
-      }
-    }
-
-    if (init) {
-      onInit();
-      resetDownloadViewAnimationKey();
-    }
+  Future<void> _loadInfoFile(File infoFile, String dirPath) async {
+    await storageAdapter.loadInfoFile(infoFile, dirPath);
   }
 
   Future<void> rebuildGalleryTasks() async {
-    final _tasks = await isarHelper.findAllGalleryTasks();
+    final tasks = await isarHelper.findAllGalleryTasksIsolate();
 
-    _tasks.forEach((task) => _writeTaskInfoFile(task));
+    for (final task in tasks) {
+      if (task.coverImage == null) {
+        await isarHelper.updateGalleryTaskCover(task.gid);
+      }
+      storageAdapter.writeTaskInfoFile(task);
+    }
+  }
+
+  void _updateShowKey(
+    int gid,
+    String showKey, {
+    bool updateDB = false,
+  }) {
+    logger.t('update showKey $gid $showKey');
+    dState.showKeyMap[gid] = showKey;
+    if (!(dState.showKeyCompleteMap[gid]?.isCompleted ?? false)) {
+      dState.showKeyCompleteMap[gid]?.complete(true);
+    }
+    if (updateDB) {
+      // 如果直接操作数据库更新，不更新 map 数据，会导致后续状态更新时，直接将 map 中的 task 写入数据库，导致 showKey 丢失
+      // 所以这里需要更新 map 数据 ， 数据库的更新由后续状态更新时，自动更新
+      // TODO(3003n): 优化状态更新时，任务表的更新逻辑
+      final task = dState.galleryTaskMap[gid];
+      if (task != null) {
+        dState.galleryTaskMap[gid] = task.copyWith(showKey: showKey);
+      }
+    }
   }
 
   /// 开始下载
   Future<void> _startImageTask({
     required GalleryTask galleryTask,
-    int? fCount,
+    int? groupCount,
     List<GalleryImage>? images,
   }) async {
-    // logger.d('_startImageTask ${galleryTask.gid} ${galleryTask.title}');
-
-    // logger.d('${galleryTask.toString()} ');
+    logger.d(
+        '开始下载任务: gid=${galleryTask.gid}, 标题=${galleryTask.title}, 状态=${galleryTask.status}');
 
     // 如果完成数等于文件数 那么更新状态为完成
     if (galleryTask.completCount == galleryTask.fileCount) {
-      logger.d('complete ${galleryTask.gid}  ${galleryTask.title}');
-
+      logger.d(
+          '任务已完成: gid=${galleryTask.gid}, 完成数=${galleryTask.completCount}/${galleryTask.fileCount}');
       await galleryTaskComplete(galleryTask.gid);
       _updateDownloadView(['DownloadGalleryItem_${galleryTask.gid}']);
+      return;
     }
 
     // 初始化下载计时控制
+    // logger.d('初始化下载计时器: gid=${galleryTask.gid}');
     _initDownloadStateChkTimer(galleryTask.gid);
 
     final List<GalleryImageTask> imageTasksOri =
-        await isarHelper.findImageTaskAllByGid(galleryTask.gid);
+        await isarHelper.findImageTaskAllByGidIsolate(galleryTask.gid);
+    logger.d('获取已有图片任务: gid=${galleryTask.gid}, 任务数=${imageTasksOri.length}');
 
     final completeCount = imageTasksOri
         .where((element) => element.status == TaskStatus.complete.value)
         .length;
+    logger.d(
+        '已完成图片数: gid=${galleryTask.gid}, 完成数=$completeCount/${imageTasksOri.length}');
 
-    await isarHelper
-        .putGalleryTask(galleryTask.copyWith(completCount: completeCount));
-
-    logger.v(
-        '${imageTasksOri.where((element) => element.status != TaskStatus.complete.value).map((e) => e.toString()).join('\n')} ');
+    await isarHelper.putGalleryTaskIsolate(
+        galleryTask.copyWith(completCount: completeCount));
 
     // 初始化下载Map
     final initCount = _initDownloadMapByGid(galleryTask.gid, images: images);
-    logger.v('initCount: $initCount');
+    logger.d('初始化下载Map: gid=${galleryTask.gid}, 初始数量=$initCount');
 
     final putCount = await _updateImageTasksByGid(galleryTask.gid);
-    logger.v('putCount: $putCount');
+    logger.d('更新图片任务到数据库: gid=${galleryTask.gid}, 更新数量=$putCount');
 
+    logger.d('更新任务状态为running: gid=${galleryTask.gid}');
     galleryTaskUpdateStatus(galleryTask.gid, TaskStatus.running);
 
-    final CancelToken _cancelToken = CancelToken();
-    dState.cancelTokenMap[galleryTask.gid] = _cancelToken;
+    _clearErrInfo(galleryTask.gid, updateView: false);
 
-    logger.v('fileCount:${galleryTask.fileCount} url:${galleryTask.url}');
+    final CancelToken cancelToken = CancelToken();
+    dState.cancelTokenMap[galleryTask.gid] = cancelToken;
 
-    if (galleryTask.realDirPath == null) {
+    final realDirPath = galleryTask.realDirPath;
+    if (realDirPath == null) {
+      logger.e('下载路径为空: gid=${galleryTask.gid}');
       return;
     }
 
-    final String downloadParentPath = galleryTask.realDirPath!;
+    final String downloadParentPath = realDirPath;
+    logger.d('下载父目录: gid=${galleryTask.gid}, path=$downloadParentPath');
 
-    if (downloadParentPath.isContentUri) {
-      logger.d('^^^^^^^^^^ downloadParentPath $downloadParentPath');
-      // await safCreateDirectory(
-      //   Uri.parse(downloadParentPath),
-      //   documentToTree: true,
-      // );
-    }
-
-    final List<int> _completeSerList = imageTasksOri
+    final List<int> completeSerList = imageTasksOri
         .where((element) => element.status == TaskStatus.complete.value)
         .map((e) => e.ser)
         .toList();
 
-    final int _maxCompleteSer =
-        _completeSerList.isNotEmpty ? _completeSerList.reduce(max) : 0;
-
-    logger.v('_maxCompleteSer:$_maxCompleteSer');
+    final int maxCompleteSer =
+        completeSerList.isNotEmpty ? completeSerList.reduce(max) : 0;
+    logger.d('最大已完成序号: gid=${galleryTask.gid}, maxCompleteSer=$maxCompleteSer');
 
     // 循环进行下载图片
+    logger.d('开始循环下载: gid=${galleryTask.gid}, 文件总数=${galleryTask.fileCount}');
     for (int index = 0; index < galleryTask.fileCount; index++) {
       final itemSer = index + 1;
 
-      final _oriImageTask =
+      final oriImageTask =
           imageTasksOri.firstWhereOrNull((element) => element.ser == itemSer);
-      if (_oriImageTask?.status == TaskStatus.complete.value) {
+      if (oriImageTask?.status == TaskStatus.complete.value) {
+        logger.t('图片已完成，跳过: gid=${galleryTask.gid}, ser=$itemSer');
         continue;
       }
 
-      logger.v('ser:$itemSer/${imageTasksOri.length}');
+      logger.t(
+          '准备下载图片: gid=${galleryTask.gid}, ser=$itemSer/${galleryTask.fileCount}');
 
-      if (fCount == null || fCount < 1) {
-        fCount = await _fetchFirstPageCount(galleryTask.url!,
-            cancelToken: _cancelToken);
+      if (groupCount == null || groupCount < 1) {
+        logger.d('获取首页图片数量: gid=${galleryTask.gid}, url=${galleryTask.url}');
+        groupCount = await imageProcessor.fetchFirstPageCount(
+          galleryTask.url!,
+          cancelToken: cancelToken,
+        );
+        logger.d('获取首页图片数量结果: gid=${galleryTask.gid}, fileCount=$groupCount');
+      }
+
+      final showKey = dState.showKeyMap[galleryTask.gid];
+
+      if (index > 0 && showKey == null) {
+        logger.d('等待showKey: gid=${galleryTask.gid}, index=$index');
+        dState.showKeyCompleteMap[galleryTask.gid] = Completer<bool>.sync();
+        await dState.showKeyCompleteMap[galleryTask.gid]?.future;
+        logger.d(
+            '获取到showKey: gid=${galleryTask.gid}, showKey=${dState.showKeyMap[galleryTask.gid]}');
       }
 
       dState.executor.scheduleTask(() async {
-        final GalleryImage? tImage = await _checkAndGetImages(galleryTask.gid,
-            itemSer, galleryTask.fileCount, fCount!, galleryTask.url);
+        logger.d('开始处理图片任务: gid=${galleryTask.gid}, ser=$itemSer');
+        final GalleryImage? preImage =
+            await imageProcessor.checkAndGetImageList(
+          galleryTask.gid,
+          itemSer,
+          galleryTask.fileCount,
+          groupCount!,
+          galleryTask.url,
+          cancelToken: cancelToken,
+          addAllImagesCallback: _addAllImages,
+          getImageObjCallback: _getImageObj,
+        );
 
-        if (tImage != null) {
+        if (preImage != null) {
+          logger.t(
+              '获取到图片信息: gid=${galleryTask.gid}, ser=$itemSer, imageUrl=${preImage.imageUrl}');
           final int maxSer = galleryTask.fileCount + 1;
 
-          logger.v(
-              'itemSer, _maxCompleteSer + 1: $itemSer, ${_maxCompleteSer + 1}');
-
           try {
-            await _downloadImageFlow(
-              tImage,
-              _oriImageTask,
+            logger.t('开始下载图片: gid=${galleryTask.gid}, ser=$itemSer');
+            await imageProcessor.downloadImageFlow(
+              preImage,
+              oriImageTask,
               galleryTask.gid,
               downloadParentPath,
               maxSer,
+              showKey: dState.showKeyMap[galleryTask.gid],
               downloadOrigImage: galleryTask.downloadOrigImage ?? false,
-              cancelToken: _cancelToken,
-              reDownload: itemSer > 1 && itemSer < _maxCompleteSer + 2,
+              cancelToken: cancelToken,
+              reDownload: itemSer > 1 && itemSer < maxCompleteSer + 2,
               onDownloadCompleteWithFileName: (String fileName) =>
-                  _onDownloadComplete(fileName, galleryTask.gid, itemSer),
+                  _onDownloadComplete(
+                fileName,
+                galleryTask.gid,
+                itemSer,
+              ),
+              putImageTaskCallback: _putImageTask,
             );
-          } on DioError catch (e) {
+            logger.t('下载图片完成: gid=${galleryTask.gid}, ser=$itemSer');
+          } on DioException catch (e) {
             // 忽略 [DioErrorType.cancel]
             if (!CancelToken.isCancel(e)) {
+              logger.e(
+                  '下载图片Dio错误: gid=${galleryTask.gid}, ser=$itemSer, error=$e');
               rethrow;
             }
-
-            // loggerSimple.d('$itemSer Cancel');
+            logger.t('下载图片取消: gid=${galleryTask.gid}, ser=$itemSer');
           } on EhError catch (e) {
+            logger
+                .e('下载图片EH错误: gid=${galleryTask.gid}, ser=$itemSer, error=$e');
             if (e.type == EhErrorType.image509) {
               show509Toast();
               _galleryTaskPausedAll();
               dState.executor.close();
               resetConcurrency();
+              _updateErrInfo(galleryTask.gid, '509');
+            }
+            rethrow;
+          } on HttpException catch (e) {
+            logger.e(
+                '下载图片HTTP错误: gid=${galleryTask.gid}, ser=$itemSer, error=$e');
+            if (e is BadRequestException && e.code == 429) {
+              show429Toast();
+              _galleryTaskPausedAll();
+              dState.executor.close();
+              resetConcurrency();
+              _updateErrInfo(galleryTask.gid, '429');
             }
             rethrow;
           } catch (e) {
+            logger
+                .e('下载图片未知错误: gid=${galleryTask.gid}, ser=$itemSer, error=$e');
             rethrow;
           }
+        } else {
+          logger.e('获取图片信息失败: gid=${galleryTask.gid}, ser=$itemSer');
         }
       });
+    }
+    logger.d('所有图片任务已加入队列: gid=${galleryTask.gid}');
+  }
+
+  void _updateErrInfo(int gid, String error) {
+    dState.errInfoMap[gid] = error;
+    _updateDownloadView(['DownloadGalleryItem_$gid']);
+  }
+
+  void _clearErrInfo(int gid, {bool updateView = true}) {
+    dState.errInfoMap.remove(gid);
+    if (updateView) {
+      _updateDownloadView(['DownloadGalleryItem_$gid']);
     }
   }
 
   // 下载完成回调
   Future _onDownloadComplete(String fileName, int gid, int itemSer) async {
-    logger.v('********** $itemSer complete $fileName');
-
-    // final task = await isarHelper.findImageTaskAllByGidSer(gid, itemSer);
-    // logger.d('task is null: ${task == null}');
+    loggerSimple.d('画廊项目下载完成: gid=$gid, 序号=$itemSer, 文件=$fileName');
 
     // 下载完成 更新数据库明细
-    // logger.v('下载完成 更新数据库明细');
-    await isarHelper.updateImageTaskStatus(
-      gid,
-      itemSer,
-      TaskStatus.complete.value,
-    );
+    final List<GalleryImageTask> listComplete = kDebugMode
+        ? await isarHelper.onDownloadComplete(
+            gid,
+            itemSer,
+            TaskStatus.complete.value,
+          )
+        : await isarHelper.onDownloadCompleteIsolate(
+            gid,
+            itemSer,
+            TaskStatus.complete.value,
+          );
 
-    // 更新ui
-    final List<GalleryImageTask> listComplete = await isarHelper
-        .finaAllImageTaskByGidAndStatus(gid, TaskStatus.complete.value);
+    loggerSimple.d('已完成图片: gid=$gid, 数量=${listComplete.length}');
+    loggerSimple.d(
+        '序号列表=${listComplete.map((e) => e.ser).sorted((a, b) => a.compareTo(b)).join(',')}');
 
-    logger.v(
-        'listComplete:  ${listComplete.length}: ${listComplete.map((e) => e.ser).join(',')}');
+    final coverImg =
+        listComplete.firstWhereOrNull((element) => element.ser == 1)?.filePath;
+    loggerSimple.t('封面图片: gid=$gid, 路径=$coverImg');
 
-    final GalleryTask? _task = galleryTaskUpdate(
+    final GalleryTask? task = galleryTaskUpdate(
       gid,
       countComplete: listComplete.length,
-      coverImg: itemSer == 1 ? fileName : null,
+      coverImg: coverImg,
     );
-    if (_task?.fileCount == listComplete.length) {
-      galleryTaskComplete(gid);
-    }
 
-    if (_task != null) {
-      await isarHelper.putGalleryTask(_task);
-    }
-    _updateDownloadView(['DownloadGalleryItem_$gid']);
-  }
+    if (task != null) {
+      loggerSimple.t(
+          '检查画廊是否完成: gid=$gid, 已完成=${listComplete.length}/${task.fileCount}');
 
-  /// 自动重试检查
-  /// [kRetryThresholdTime] 速度没有变化, 重试该任务
-  void _totalDownloadSpeed(
-    int gid, {
-    int maxCount = 3,
-    int checkMaxCount = 10,
-    int periodSeconds = 1,
-  }) {
-    final int totCurCount = dState.downloadCounts.entries
-        .where((element) => element.key.startsWith('${gid}_'))
-        .map((e) => e.value)
-        .sum;
-
-    dState.lastCounts[gid]?.add(totCurCount);
-
-    dState.lastCounts.putIfAbsent(gid, () => [0]);
-    final List<int> lastCounts = dState.lastCounts[gid] ?? [0];
-    final List<int> lastCountsTopCheck = lastCounts.reversed
-        .toList()
-        .sublist(0, min(lastCounts.length, checkMaxCount));
-
-    logger
-        .v('${lastCountsTopCheck.join(',')}\n${lastCounts.reversed.join(',')}');
-
-    final speedCheck =
-        (max(totCurCount - lastCountsTopCheck.reversed.first, 0) /
-                (lastCountsTopCheck.length * periodSeconds))
-            .round();
-
-    logger.v(
-        'speedCheck:${renderSize(speedCheck)}\n${lastCountsTopCheck.join(',')}');
-
-    // 用速度检查是否需要重试
-    if (speedCheck == 0) {
-      if (dState.noSpeed[gid] != null) {
-        dState.noSpeed[gid] = dState.noSpeed[gid]! + 1;
+      if (task.fileCount == listComplete.length) {
+        loggerSimple
+            .d('画廊任务全部完成: gid=$gid, ${listComplete.length}/${task.fileCount}');
+        galleryTaskComplete(gid);
       } else {
-        dState.noSpeed[gid] = 1;
+        loggerSimple
+            .d('画廊任务部分完成: gid=$gid, ${listComplete.length}/${task.fileCount}');
       }
-
-      if ((dState.noSpeed[gid] ?? 0) > kRetryThresholdTime) {
-        logger.d('$gid retry = ' + DateTime.now().toString());
-        Future<void>(() => galleryTaskPaused(gid, silent: true))
-            .then((_) => Future.delayed(const Duration(microseconds: 1000)))
-            .then((_) => galleryTaskResume(gid));
-      }
+    } else {
+      logger.e('无法更新画廊任务: gid=$gid, 任务不存在');
     }
 
-    // 显示的速度
-    final List<int> lastCountsTopShow = lastCounts.reversed
-        .toList()
-        .sublist(0, min(lastCounts.length, maxCount));
-    final speedShow = (max(totCurCount - lastCountsTopShow.reversed.first, 0) /
-            (lastCountsTopShow.length * periodSeconds))
-        .round();
-    logger.v(
-        'speedShow:${renderSize(speedShow)}\n${lastCountsTopShow.join(',')}');
-    dState.downloadSpeeds[gid] = renderSize(speedShow);
+    if (task != null) {
+      await isarHelper.putGalleryTask(task);
+    }
     _updateDownloadView(['DownloadGalleryItem_$gid']);
   }
 
@@ -1334,12 +922,14 @@ class DownloadController extends GetxController {
     }
   }
 
-  Future _putImageTask(
+  Future<void> _putImageTask(
     int gid,
-    GalleryImage image, {
+    GalleryImage image,
     String? fileName,
     int? status,
-  }) async {
+  ) async {
+    // final GalleryImageTask? oriImageTask =
+    //     await isarHelper.findImageTaskAllByGidSerIsolate(gid, image.ser);
     final GalleryImageTask? oriImageTask =
         await isarHelper.findImageTaskAllByGidSer(gid, image.ser);
 
@@ -1355,7 +945,7 @@ class DownloadController extends GetxController {
     );
 
     final GalleryImageTask imageTask = oriImageTask?.copyWith(
-          token: image.token,
+          token: image.token ?? '',
           href: image.href,
           imageUrl: image.imageUrl,
           sourceId: image.sourceId,
@@ -1364,16 +954,20 @@ class DownloadController extends GetxController {
         ) ??
         newImageTask;
 
-    logger.v(
+    logger.t(
         'putImageTask => statue:${imageTask.status} name:${imageTask.filePath}');
 
-    await isarHelper.putImageTask(imageTask);
+    if (kDebugMode) {
+      await isarHelper.putImageTask(imageTask);
+    } else {
+      await isarHelper.putImageTaskIsolate(imageTask);
+    }
   }
 
   Future<int> _updateImageTasksByGid(int gid,
       {List<GalleryImage>? images}) async {
     // 插入所有任务明细
-    final List<GalleryImageTask>? _galleryImageTasks =
+    final List<GalleryImageTask>? galleryImageTasks =
         (images ?? dState.downloadMap[gid])
             ?.map((GalleryImage e) => GalleryImageTask(
                   gid: gid,
@@ -1385,11 +979,57 @@ class DownloadController extends GetxController {
                 ))
             .toList();
 
-    if (_galleryImageTasks != null) {
-      logger.v('插入所有任务明细 $gid ${_galleryImageTasks.length}');
-      await isarHelper.putAllImageTask(_galleryImageTasks);
+    if (galleryImageTasks != null) {
+      logger.d('插入所有任务明细 $gid ${galleryImageTasks.length}');
+      await isarHelper.putAllImageTaskIsolate(galleryImageTasks);
     }
 
-    return _galleryImageTasks?.length ?? 0;
+    return galleryImageTasks?.length ?? 0;
+  }
+
+  // 暂停所有任务
+  void _galleryTaskPausedAll() {
+    for (final task in dState.galleryTasks) {
+      if (task.status != TaskStatus.complete.value) {
+        galleryTaskPaused(task.gid);
+        _updateDownloadView(['DownloadGalleryItem_${task.gid}']);
+      }
+    }
+  }
+
+  /// 设置同时下载的画廊数
+  void setConcurrentGalleries(int count) {
+    logger
+        .d('请求设置同时下载画廊数: $count, 当前值: ${ehSettingService.concurrentGalleries}');
+
+    if (count > 0 && count <= 5) {
+      final int oldValue = ehSettingService.concurrentGalleries;
+      ehSettingService.concurrentGalleries = count;
+      logger.d('设置同时下载画廊数成功: $oldValue -> $count');
+
+      logger.d('更新槽位管理器最大并发数: $count');
+      gallerySlotManager.setMaxConcurrentGalleries(count);
+      logger.d(
+          '槽位管理器更新完成, 当前活动画廊: ${gallerySlotManager.activeGalleriesCount}, 等待数: ${gallerySlotManager.waitingCount}');
+    } else {
+      logger.e('设置同时下载画廊数失败: 值超出范围(1-5): $count');
+    }
+  }
+
+  /// 设置最大下载图片线程数
+  void setMultiDownload(int count) {
+    loggerSimple
+        .d('请求设置最大下载图片线程数: $count, 当前值: ${ehSettingService.multiDownload}');
+
+    if (count > 0 && count <= 32) {
+      final int oldValue = ehSettingService.multiDownload;
+      ehSettingService.multiDownload = count;
+      loggerSimple.d('设置最大下载图片线程数成功: $oldValue -> $count');
+
+      // 重置并发设置，应用新的线程数
+      resetConcurrency();
+    } else {
+      logger.e('设置最大下载图片线程数失败: 值超出范围(1-32): $count');
+    }
   }
 }

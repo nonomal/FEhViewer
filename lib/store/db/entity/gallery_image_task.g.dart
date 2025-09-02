@@ -23,62 +23,65 @@ abstract class _$GalleryImageTaskCWProxy {
 
   GalleryImageTask status(int? status);
 
-  /// This function **does support** nullification of nullable fields. All `null` values passed to `non-nullable` fields will be ignored. You can also use `GalleryImageTask(...).copyWith.fieldName(...)` to override fields one at a time with nullification support.
+  /// Creates a new instance with the provided field values.
+  /// Passing `null` to a nullable field nullifies it, while `null` for a non-nullable field is ignored. To update a single field use `GalleryImageTask(...).copyWith.fieldName(value)`.
   ///
-  /// Usage
+  /// Example:
   /// ```dart
   /// GalleryImageTask(...).copyWith(id: 12, name: "My name")
-  /// ````
+  /// ```
   GalleryImageTask call({
-    int? gid,
-    String? token,
+    int gid,
+    String token,
     String? href,
     String? sourceId,
     String? imageUrl,
-    int? ser,
+    int ser,
     String? filePath,
     int? status,
   });
 }
 
-/// Proxy class for `copyWith` functionality. This is a callable class and can be used as follows: `instanceOfGalleryImageTask.copyWith(...)`. Additionally contains functions for specific fields e.g. `instanceOfGalleryImageTask.copyWith.fieldName(...)`
+/// Callable proxy for `copyWith` functionality.
+/// Use as `instanceOfGalleryImageTask.copyWith(...)` or call `instanceOfGalleryImageTask.copyWith.fieldName(value)` for a single field.
 class _$GalleryImageTaskCWProxyImpl implements _$GalleryImageTaskCWProxy {
   const _$GalleryImageTaskCWProxyImpl(this._value);
 
   final GalleryImageTask _value;
 
   @override
-  GalleryImageTask gid(int gid) => this(gid: gid);
+  GalleryImageTask gid(int gid) => call(gid: gid);
 
   @override
-  GalleryImageTask token(String token) => this(token: token);
+  GalleryImageTask token(String token) => call(token: token);
 
   @override
-  GalleryImageTask href(String? href) => this(href: href);
+  GalleryImageTask href(String? href) => call(href: href);
 
   @override
-  GalleryImageTask sourceId(String? sourceId) => this(sourceId: sourceId);
+  GalleryImageTask sourceId(String? sourceId) => call(sourceId: sourceId);
 
   @override
-  GalleryImageTask imageUrl(String? imageUrl) => this(imageUrl: imageUrl);
+  GalleryImageTask imageUrl(String? imageUrl) => call(imageUrl: imageUrl);
 
   @override
-  GalleryImageTask ser(int ser) => this(ser: ser);
+  GalleryImageTask ser(int ser) => call(ser: ser);
 
   @override
-  GalleryImageTask filePath(String? filePath) => this(filePath: filePath);
+  GalleryImageTask filePath(String? filePath) => call(filePath: filePath);
 
   @override
-  GalleryImageTask status(int? status) => this(status: status);
+  GalleryImageTask status(int? status) => call(status: status);
 
   @override
 
-  /// This function **does support** nullification of nullable fields. All `null` values passed to `non-nullable` fields will be ignored. You can also use `GalleryImageTask(...).copyWith.fieldName(...)` to override fields one at a time with nullification support.
+  /// Creates a new instance with the provided field values.
+  /// Passing `null` to a nullable field nullifies it, while `null` for a non-nullable field is ignored. To update a single field use `GalleryImageTask(...).copyWith.fieldName(value)`.
   ///
-  /// Usage
+  /// Example:
   /// ```dart
   /// GalleryImageTask(...).copyWith(id: 12, name: "My name")
-  /// ````
+  /// ```
   GalleryImageTask call({
     Object? gid = const $CopyWithPlaceholder(),
     Object? token = const $CopyWithPlaceholder(),
@@ -127,7 +130,8 @@ class _$GalleryImageTaskCWProxyImpl implements _$GalleryImageTaskCWProxy {
 }
 
 extension $GalleryImageTaskCopyWith on GalleryImageTask {
-  /// Returns a callable class that can be used as follows: `instanceOfGalleryImageTask.copyWith(...)` or like so:`instanceOfGalleryImageTask.copyWith.fieldName(...)`.
+  /// Returns a callable class used to build a new instance with modified fields.
+  /// Example: `instanceOfGalleryImageTask.copyWith(...)` or `instanceOfGalleryImageTask.copyWith.fieldName(...)`.
   // ignore: library_private_types_in_public_api
   _$GalleryImageTaskCWProxy get copyWith => _$GalleryImageTaskCWProxyImpl(this);
 }
@@ -231,7 +235,7 @@ const GalleryImageTaskSchema = CollectionSchema(
   getId: _galleryImageTaskGetId,
   getLinks: _galleryImageTaskGetLinks,
   attach: _galleryImageTaskAttach,
-  version: '3.1.0+1',
+  version: '3.3.0-dev.1',
 );
 
 int _galleryImageTaskEstimateSize(
@@ -2165,14 +2169,14 @@ extension GalleryImageTaskQueryProperty
 
 GalleryImageTask _$GalleryImageTaskFromJson(Map<String, dynamic> json) =>
     GalleryImageTask(
-      gid: json['gid'] as int,
+      gid: (json['gid'] as num).toInt(),
       token: json['token'] as String,
       href: json['href'] as String?,
       sourceId: json['sourceId'] as String?,
       imageUrl: json['imageUrl'] as String?,
-      ser: json['ser'] as int,
+      ser: (json['ser'] as num).toInt(),
       filePath: json['filePath'] as String?,
-      status: json['status'] as int?,
+      status: (json['status'] as num?)?.toInt(),
     );
 
 Map<String, dynamic> _$GalleryImageTaskToJson(GalleryImageTask instance) =>

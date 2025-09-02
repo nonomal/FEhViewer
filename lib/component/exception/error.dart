@@ -10,6 +10,10 @@ enum EhErrorType {
   image509,
 
   imageHide,
+
+  parse,
+
+  keyMismatch,
 }
 
 class EhError implements Exception {
